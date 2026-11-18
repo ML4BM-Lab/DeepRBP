@@ -464,6 +464,101 @@ def analyze_transcript_to_gene_ratios(
 # ============================================================
 
 
+def calculate_mean_isoform_fractions(transcript_tpm, gene_tpm, labels,
+                                    categories, min_valid):
+    """Calculate mean transcript/gene fractions using positive gene TPM."""
+    valid = gene_tpm > 0
+    fraction = transcript_tpm[valid] / gene_tpm[valid, None]
+    global_mean = fraction.mean(axis=0) if valid.sum() >= min_valid else None
+
+    valid_labels = labels[valid]
+    tumor_means = {}
+    tumor_n = {}
+
+    for cat in categories:
+        selected = valid_labels == cat
+        tumor_n[cat] = int(selected.sum())
+        if selected.sum() >= min_valid:
+            tumor_means[cat] = fraction[selected].mean(axis=0)
+
+    return fraction, global_mean, tumor_means, tumor_n
+
+
+def predict_mean_isoform_fractions(global_means, tumor_means, labels):
+    """Apply Train mean transcript/gene fractions by tumor category."""
+    n = len(labels)
+    global_values = np.broadcast_to(
+        global_means.to_numpy(), (n, len(global_means))).copy()
+
+    available = tumor_means.index
+    tumor_values = np.full((n, len(global_means)), np.nan, dtype=float)
+
+    for cat in labels.unique():
+        if cat in available:
+            tumor_values[labels.to_numpy() == cat] = (
+                tumor_means.loc[cat].to_numpy())
+
+    return global_values, tumor_values
+
+
+def permute_rbp_donors_by_patient(patients, tumors, seed):
+    """Permute complete sample profiles within tumors and across patients."""
+    rng = np.random.default_rng(seed)
+    donors = np.full(len(patients), -1, dtype=np.int64)
+
+    for tumor in sorted(set(tumors)):
+        positions = np.flatnonzero(tumors == tumor)
+        counts = pd.Series(patients[positions]).value_counts()
+        if len(counts) < 2 or counts.max() > len(positions) // 2:
+            raise ValueError(f"No different-patient bijection for tumor {tumor}")
+        for _ in range(10000):
+            shuffled = rng.permutation(positions)
+            if np.all(patients[positions] != patients[shuffled]):
+                donors[positions] = shuffled
+                break
+        else:
+            raise ValueError(f"Could not draw a valid donor assignment for {tumor}")
+
+    if not np.array_equal(np.sort(donors), np.arange(len(patients))):
+        raise AssertionError("Donors are not a sample-wise permutation")
+    if not np.array_equal(tumors, tumors[donors]):
+        raise AssertionError("Cross-tumor donor")
+    if np.any(patients == patients[donors]):
+        raise AssertionError("Self/same-patient donor")
+    return donors
+
+
+def calculate_fraction_mae_on_pairs(predicted, observed, paired_keys, mapping):
+    """Calculate raw fraction MAE for each eligible gene-sample pair."""
+    gene_for_trans = mapping.set_index("Transcript_ID").loc[
+        observed.columns, "Gene_ID"
+    ]
+    positions_by_gene = gene_for_trans.groupby(
+        gene_for_trans, sort=False
+    ).indices
+
+    sample_index = observed.index
+    y = observed.to_numpy(dtype=float)
+    x = predicted.to_numpy(dtype=float)
+    result = np.full(len(paired_keys), np.nan)
+
+    for gene, rows in paired_keys.groupby("Gene_ID", sort=False).indices.items():
+        columns = np.asarray(positions_by_gene[gene], dtype=np.int64)
+        sample_pos = sample_index.get_indexer(
+            paired_keys.iloc[rows]["sample_id"]
+        )
+        if (sample_pos < 0).any():
+            raise ValueError("Missing sample in paired support")
+
+        error = np.abs(
+            x[np.ix_(sample_pos, columns)]
+            - y[np.ix_(sample_pos, columns)]
+        )
+        result[rows] = error.mean(axis=1)
+
+    return result
+
+
 def calculate_isoform_jsd(
     pred_df: pd.DataFrame,
     true_df: pd.DataFrame,
