@@ -844,3 +844,47 @@ def evaluate_isoform_usage_by_category(
         "sum_pairs": r_all,
         "pooled": pooled,
     }
+
+
+def calculate_isoform_usage_percentages(pred_tpm: pd.DataFrame, mapping: pd.DataFrame) -> pd.DataFrame:
+    """Percent TPM per modelled isoform within each gene and sample.
+
+    Input TPM must have samples as rows and transcript IDs as columns.
+    Zero-sum gene/sample groups return NaN; TPM values are never altered.
+    """
+    if not isinstance(pred_tpm, pd.DataFrame) or not isinstance(mapping, pd.DataFrame):
+        raise TypeError("pred_tpm and mapping must be pandas DataFrames")
+    if pred_tpm.empty:
+        raise ValueError("pred_tpm must contain samples and transcripts")
+    if not pred_tpm.index.is_unique or not pred_tpm.columns.is_unique:
+        raise ValueError("Duplicate sample or transcript identifiers")
+    if not {"Transcript_ID", "Gene_ID"}.issubset(mapping.columns):
+        raise ValueError("mapping must contain Transcript_ID and Gene_ID")
+    if (mapping["Transcript_ID"].isna().any() or mapping["Transcript_ID"].duplicated().any()
+            or mapping["Gene_ID"].isna().any()):
+        raise ValueError("Missing or duplicate transcript mapping identifiers")
+    if not pred_tpm.columns.isin(mapping["Transcript_ID"]).all():
+        raise ValueError("Unmapped modelled transcript")
+    if not all(pd.api.types.is_numeric_dtype(dt) for dt in pred_tpm.dtypes):
+        raise TypeError("Predicted transcript TPM values must be numeric")
+
+    values = pred_tpm.to_numpy(dtype=float)
+    if not np.isfinite(values).all() or (values < 0).any():
+        raise ValueError("Predicted transcript TPM must be finite and non-negative")
+
+    aligned_genes = mapping.set_index("Transcript_ID").loc[pred_tpm.columns, "Gene_ID"]
+    positions_by_gene = aligned_genes.groupby(aligned_genes, sort=False).indices
+    percentages = np.full(values.shape, np.nan, dtype=float)
+
+    for gene_id, positions in positions_by_gene.items():
+        gene_tpm = values[:, positions]
+        denominator = gene_tpm.sum(axis=1)
+        if not np.isfinite(denominator).all():
+            raise ValueError(f"Non-finite transcript TPM sum for gene {gene_id}")
+        valid_samples = np.flatnonzero(denominator > 0)
+        if len(valid_samples):
+            percentages[np.ix_(valid_samples, positions)] = (
+                100.0 * gene_tpm[valid_samples] / denominator[valid_samples, None]
+            )
+
+    return pd.DataFrame(percentages, index=pred_tpm.index, columns=pred_tpm.columns)
