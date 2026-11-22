@@ -89,7 +89,8 @@ class PrepareData:
         return data
 
     def split_data(self, data: Dict[str, pd.DataFrame], test_fraction: float, 
-                   test_name: str = 'validation') -> Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame]]:
+                   test_name: str = 'validation', *, split_mode='sample', group_column=None,
+                   tcga_patient=False, group_n_splits=None, group_fold=None, seed=42) -> Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame]]:
         """Splits data into training and validation (or test) sets.
             
         Args:
@@ -105,7 +106,11 @@ class PrepareData:
             train_data, valid_data = prep_data.split_data(data, sample_category='detailed_category', test_fraction=0.2)
         """
         self.logger.log("\n Splitting data into train and validation (or test) sets...", level=self.verbose)
-        splitter = DataSplitter(data, self.sample_category)
+        splitter = DataSplitter(
+            data, self.sample_category, seed=seed, split_mode=split_mode,
+            group_column=group_column, tcga_patient=tcga_patient,
+            group_n_splits=group_n_splits, group_fold=group_fold
+        )
         return splitter.split_data_sets(test_fraction, test_name)
 
     def save_split_data(self, train_data: pd.DataFrame, valid_data: pd.DataFrame):

@@ -5,6 +5,8 @@ import pandas as pd
 import joblib
 import os
 from sklearn.preprocessing import StandardScaler
+import re
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.model_selection import train_test_split as sk_train_test_split
 from typing import Dict, Tuple
 
@@ -116,7 +118,8 @@ class DataImporter:
     
 
 class DataSplitter:
-    def __init__(self, data: Dict[str, pd.DataFrame], sample_category: str = "detailed_category", seed: int = 42, verbose: int = 1):
+    def __init__(self, data: Dict[str, pd.DataFrame], sample_category: str = "detailed_category", seed: int = 42, verbose: int = 1, *,
+                 split_mode="sample", group_column=None, tcga_patient=False, group_n_splits=None, group_fold=None):
         """
         Initialize the DataSplitter class for splitting datasets into training, validation/test sets.
 
@@ -139,26 +142,117 @@ class DataSplitter:
         self.logger = Logger(self.verbose)
         self.data = data
         self.seed = seed
+        self.split_mode = split_mode
+        self.group_column = group_column
+        self.tcga_patient = tcga_patient
+        self.group_n_splits = group_n_splits
+        self.group_fold = group_fold
         self.sample_ids_index = self.data['metadata_df'].index # Index of sample IDs
         self.sample_category_labels = self.data['metadata_df'][sample_category] # Series of sample categories
 
     def split_data(self, test_size: float) -> Tuple[list, list]:
-        """Perform a stratified train-test split based on the detailed_category in metadata.
-        Parameters:
-        - test_size (float): The fraction of the dataset to be used as the test set.
-
-        Returns:
-        Tuple[list, list]: Two lists containing the training and testing sample IDs.
-        """
+        """Stratify samples historically, or split indivisible groups explicitly."""
         self.logger.log(f'📊 [split_data] Performing a stratified data split with fraction division equal to {test_size}...')
-        # Perform the stratified split based on patient IDs (still strings at this point) and sample category
-        train_id, test_id = sk_train_test_split(
-            self.sample_ids_index, 
-            test_size=test_size, 
-            stratify=self.sample_category_labels, 
+
+        if self.split_mode == "sample":
+            if self.group_column is not None or self.tcga_patient or self.group_n_splits is not None or self.group_fold is not None:
+                raise ValueError("Group options require split_mode='group'.")
+
+            # Historical sample-level procedure; retain ordering and seed.
+            train_id, test_id = sk_train_test_split(
+                self.sample_ids_index,
+                test_size=test_size,
+                stratify=self.sample_category_labels,
+                random_state=self.seed
+            )
+            return train_id, test_id
+
+        if self.split_mode != "group":
+            raise ValueError(f"Unknown split_mode: {self.split_mode}")
+
+        if not isinstance(self.tcga_patient, bool):
+            raise ValueError("tcga_patient must be a boolean.")
+
+        if ((self.group_column is None and not self.tcga_patient) or
+                (self.group_column is not None and self.tcga_patient)):
+            raise ValueError("Specify exactly one of group_column or tcga_patient=True.")
+
+        if type(self.group_n_splits) is not int or self.group_n_splits < 2:
+            raise ValueError("group_n_splits must be an integer >= 2.")
+
+        if type(self.group_fold) is not int or not 1 <= self.group_fold <= self.group_n_splits:
+            raise ValueError("group_fold must be in [1, group_n_splits].")
+
+        if (not isinstance(test_size, (int, float)) or
+                abs(test_size - 1 / self.group_n_splits) > 1e-10):
+            raise ValueError("test_size must equal 1 / group_n_splits in group mode.")
+
+        if not self.sample_ids_index.is_unique or self.sample_ids_index.hasnans:
+            raise ValueError("Grouped splitting requires unique, non-null sample IDs.")
+
+        if (self.sample_category_labels.isna().any() or
+                self.sample_category_labels.astype(str).str.strip().eq("").any()):
+            raise ValueError("Missing or empty stratification labels.")
+
+        for name, frame in self.data.items():
+            if (not frame.index.is_unique or len(frame.index) != len(self.sample_ids_index)
+                    or not frame.index.isin(self.sample_ids_index).all()):
+                raise ValueError(f"Unaligned sample IDs in {name}.")
+
+        if self.tcga_patient:
+            groups = []
+
+            for sample in self.sample_ids_index:
+                match = re.fullmatch(
+                    r"(TCGA-[A-Z0-9]{2}-[A-Z0-9]{4})-[0-9]{2}[A-Z]?(?:-[A-Z0-9]+)*",
+                    str(sample)
+                )
+
+                if match is None:
+                    raise ValueError(f"Invalid TCGA sample barcode: {sample!r}")
+
+                groups.append(match.group(1))
+
+        else:
+            if not isinstance(self.group_column, str) or not self.group_column.strip():
+                raise ValueError("group_column must name a metadata column.")
+
+            if self.group_column not in self.data['metadata_df'].columns:
+                raise ValueError(f"Group column not found: {self.group_column}")
+
+            values = self.data['metadata_df'][self.group_column]
+
+            if values.isna().any():
+                raise ValueError("Group IDs contain missing values.")
+
+            groups = [str(value).strip() for value in values]
+
+            if any(not group or group.lower() in ("nan", "none", "null") for group in groups):
+                raise ValueError("Group IDs contain empty/invalid values.")
+
+        if len(set(groups)) < self.group_n_splits:
+            raise ValueError("Insufficient distinct groups for group_n_splits.")
+
+        splitter = StratifiedGroupKFold(
+            n_splits=self.group_n_splits,
+            shuffle=True,
             random_state=self.seed
         )
-        return train_id, test_id
+
+        for fold, (train_pos, test_pos) in enumerate(
+            splitter.split(self.sample_ids_index, self.sample_category_labels, groups),
+            start=1
+        ):
+            if fold == self.group_fold:
+                if {groups[i] for i in train_pos} & {groups[i] for i in test_pos}:
+                    raise RuntimeError("A patient/donor spans both partitions.")
+
+                return (
+                    self.sample_ids_index[train_pos],
+                    self.sample_ids_index[test_pos]
+                )
+
+        raise RuntimeError("The requested group fold was not generated.")
 
     @classmethod
     def split_data_class(cls, data: Dict[str, pd.DataFrame], sample_category: str, 

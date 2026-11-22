@@ -70,6 +70,21 @@ class DeepRBPDataModule(L.LightningDataModule):
         
         # Load sampling information
         self.sample_category = self.config.get('sample_category', None) 
+        self.split_mode = self.config.get('split_mode', 'sample')
+        self.group_column = self.config.get('group_column', None)
+        self.tcga_patient = self.config.get('tcga_patient', False)
+        self.group_n_splits = self.config.get('group_n_splits', None)
+        self.group_fold = self.config.get('group_fold', None)
+        self.split_seed = self.config.get('split_seed', 42)
+        if self.split_mode == "group" and (
+            self.pre_split_train_path or self.pre_split_val_path
+        ):
+            raise ValueError(
+                "[DeepRBPDataModule] split_mode='group' requires "
+                "automatic Train/Validation splitting; "
+                "pre-split paths bypass DataSplitter. "
+                "Verify pre-split manifests independently."
+            )
         self.toy_sample_fraction = self.config.get('sample_fraction', None) # Used for filtering samples
         self.select_category = self.config.get('select_category', None) # new
         self.disease_condition = self.config.get('disease_condition', None) # new
@@ -112,7 +127,12 @@ class DeepRBPDataModule(L.LightningDataModule):
                     )
                     print_if_main("[DeepRBPDataModule] 🛠 Dividing data into Training and Validation ...")
                     # Split data on train and validation
-                    self.train_data, self.val_data = self.prep_data.split_data(self.training_all_data, self.val_fraction)
+                    self.train_data, self.val_data = self.prep_data.split_data(
+                        self.training_all_data, self.val_fraction,
+                        split_mode=self.split_mode, group_column=self.group_column,
+                        tcga_patient=self.tcga_patient, group_n_splits=self.group_n_splits,
+                        group_fold=self.group_fold, seed=self.split_seed
+                    )
                     self.prep_data.save_split_data(self.train_data, self.val_data)
                 
                 # Transform data

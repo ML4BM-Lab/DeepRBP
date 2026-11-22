@@ -38,6 +38,11 @@ def run_split_data_and_save(config_parser, output_dir: str):
         data, 
         config_parser.get('sample_category'),
         seed=config_parser.get("seed"),
+        split_mode=config_parser.get("split_mode", "sample"),
+        group_column=config_parser.get("group_column", None),
+        tcga_patient=config_parser.get("tcga_patient", False),
+        group_n_splits=config_parser.get("group_n_splits", None),
+        group_fold=config_parser.get("group_fold", None),
     )
     train_data, test_data = splitter.split_data_sets(config_parser.get('test_fraction'))
     print("Data splitted successfully.")
