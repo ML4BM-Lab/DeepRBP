@@ -11,7 +11,7 @@ library(readr)
 library(GenomicRanges)
 library(optparse)
 
-create_gxrbp <- function(input_path, output_path, output_file_name, postar_file, events_regions_file, events_gencode_file, selected_tissue_cell_line, getBM_path) {
+create_gxrbp <- function(input_path, output_path, output_file_name, postar_file, events_regions_file, events_gencode_file, selected_tissue_cell_line, getBM_path, legacy_identifiers = FALSE) {
   # Construct file paths based on input arguments
   path_events <- file.path(input_path, events_gencode_file)
   path_regions <- file.path(input_path, events_regions_file)
@@ -128,6 +128,37 @@ create_gxrbp <- function(input_path, output_path, output_file_name, postar_file,
                                    gene_map[colnames(GxRBP)],
                                    colnames(GxRBP))
   
+  # Harmonize the GENCODE v23 RBP identifiers in the audited POSTAR3 contexts.
+  # Preserve the original mapping when reproducing the historical matrices.
+  if (!legacy_identifiers) {
+    rbp_map <- character(0)
+    if (setequal(selected_tissue_cell_line, "HEK293")) {
+      # NCBP3 (C17orf85) and TDP43 (TARDBP) are aliases.
+      rbp_map <- c(NCBP3 = "ENSG00000074356", TDP43 = "ENSG00000120948")
+      # DDX3 and DDX3X share the same experimental accessions in HEK293.
+      if ("DDX3" %in% colnames(GxRBP)) {
+        stopifnot(!anyDuplicated(colnames(GxRBP)),
+                  "ENSG00000215301" %in% colnames(GxRBP),
+                  "ENSG00000215301" %in% getBM$Gene_ID[getBM$Gene_name == "DDX3X"])
+        GxRBP[["ENSG00000215301"]] <- pmax(GxRBP[["ENSG00000215301"]], GxRBP[["DDX3"]])
+        GxRBP[["DDX3"]] <- NULL
+      }
+    } else if (setequal(selected_tissue_cell_line, "K562") ||
+               setequal(selected_tissue_cell_line, c("HepG2", "Huh7"))) {
+      # Use the validated primary MATR3 identifier rather than the first match.
+      rbp_map <- c(ENSG00000280987 = "ENSG00000015479")
+    }
+    if (length(rbp_map) > 0) {
+      stopifnot(!anyDuplicated(colnames(GxRBP)))
+      for (rbp in intersect(names(rbp_map), colnames(GxRBP))) {
+        rbp_id <- rbp_map[[rbp]]
+        stopifnot(rbp_id %in% getBM$Gene_ID, !rbp_id %in% colnames(GxRBP))
+        colnames(GxRBP)[colnames(GxRBP) == rbp] <- rbp_id
+      }
+      stopifnot(!anyDuplicated(colnames(GxRBP)))
+    }
+  }
+
   # Add axis names (rownames and colnames)
   attr(GxRBP, "row_axis_name") <- "Gene_ID"
   attr(GxRBP, "col_axis_name") <- "RBP_ID"
@@ -155,7 +186,8 @@ option_list <- list(
   make_option(c("--events_regions_file"), type = "character", help = "File specifying the genomic regions of the events."),
   make_option(c("--events_gencode_file"), type = "character", help = "File with metadata on events, including IDs and positions."),
   make_option(c("--selected_tissue_cell_line"), type = "character", help = "Specifies the cell lines from POSTAR experiments to include in the matrix (comma-separated)."),
-  make_option(c("--getBM_path"), type = "character", help = "Path to getBM CSV file mapping Gene_name to Gene_ID.")
+  make_option(c("--getBM_path"), type = "character", help = "Path to getBM CSV file mapping Gene_name to Gene_ID."),
+  make_option(c("--legacy_identifiers"), action = "store_true", default = FALSE, help = "Use the original POSTAR3 RBP identifier mapping.")
 )
 
 # Parse command-line arguments
@@ -173,4 +205,4 @@ selected_tissue_cell_line <- unlist(strsplit(opt$selected_tissue_cell_line, ",")
 getBM_path <- opt$getBM_path
 
 # Call the function with the parsed arguments
-create_gxrbp(input_path, output_path, output_file_name, postar_file, events_regions_file, events_gencode_file, selected_tissue_cell_line, getBM_path)
+create_gxrbp(input_path, output_path, output_file_name, postar_file, events_regions_file, events_gencode_file, selected_tissue_cell_line, getBM_path, legacy_identifiers = opt$legacy_identifiers)
