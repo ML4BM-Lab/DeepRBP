@@ -134,6 +134,7 @@ class DeepLiftHandler:
         """
         Compute attributions (B,R) for each transcript k,
         using the YAML 'target_mode': "final" | "logit".
+        For final outputs, 'final_attribution_rule': "secant" (default) | "legacy".
 
         Parameters:
             reference_rbp_tensor (torch.Tensor): The reference RBP tensor.
@@ -163,7 +164,44 @@ class DeepLiftHandler:
         T = self.dataset.features['isoform_df'].shape[1]
 
         # Explainer instance depending on the mode:
+        use_secant = False
         if mode == "final":
+            rule = str(self.config_explain.get('final_attribution_rule', 'secant')).lower().strip()
+            if rule not in ("secant", "legacy"):
+                raise ValueError("config final_attribution_rule must be 'secant' or 'legacy'.")
+            use_secant = rule == "secant"
+            self.logger.log(f"[compute_attribution_scores] final_attribution_rule={rule}", level=1)
+
+            if use_secant:
+                if not callable(getattr(self.model, "abundance_estimator", None)):
+                    raise ValueError("Secant requires model.abundance_estimator.")
+                # Correct the local log derivative to the reference-to-input secant.
+                # Keep the observed gene TPM fixed for both RBP profiles.
+                with torch.no_grad():
+                    p = self.model.abundance_estimator(scaled_rbp_tensor).double()
+                    p0 = self.model.abundance_estimator(reference_rbp_tensor.expand_as(scaled_rbp_tensor)).double()
+                    g = gene_tensor.double()
+                    if p.shape != g.shape or p0.shape != p.shape or p.shape[1] != T:
+                        raise ValueError("Secant requires aligned sample-by-transcript outputs and gene TPMs.")
+                    if not (torch.isfinite(p).all() and torch.isfinite(p0).all() and torch.isfinite(g).all()):
+                        raise ValueError("Non-finite inputs to the secant correction.")
+                    if not ((p >= 0).all() and (p <= 1).all() and (p0 >= 0).all() and (p0 <= 1).all() and (g >= 0).all()):
+                        raise ValueError("Secant requires sigmoid outputs in [0, 1] and non-negative gene TPMs.")
+
+                    a, b = 1.0 + g * p, 1.0 + g * p0
+                    d = g * (p - p0)
+                    u = d / b
+                    delta_ln = torch.empty_like(d)
+                    small = u.abs() < 0.5
+                    delta_ln[small] = torch.log1p(u[small])
+                    delta_ln[~small] = torch.log(a[~small]) - torch.log(b[~small])
+                    secant_factor = torch.ones_like(d)
+                    nz = d != 0
+                    secant_factor[nz] = a[nz] * delta_ln[nz] / d[nz]
+                    if not (torch.isfinite(secant_factor).all() and (secant_factor > 0).all()):
+                        raise ValueError("Invalid secant correction factor.")
+                    del p, p0, g, a, b, d, u, delta_ln, small, nz
+
             explainer = DeepLift(self.model)
             use_neuron = False
             self.logger.log(
@@ -209,6 +247,8 @@ class DeepLiftHandler:
                     target=k,                          # 0..T-1
                     additional_forward_args=gene_tensor
                 )  # -> (B, R)
+                if use_secant:
+                    scores = (scores.double() * secant_factor[:, k:k+1]).to(scores.dtype)
 
             list_batch_scores.append(scores)
 
